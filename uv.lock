@@ -124,6 +124,7 @@ name = "fast-flux"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "accelerate" },
     { name = "bitsandbytes" },
     { name = "diffusers", extra = ["torch"] },
     { name = "protobuf" },
@@ -134,6 +135,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "accelerate", specifier = ">=1.11.0" },
     { name = "bitsandbytes", specifier = ">=0.48.2" },
     { name = "diffusers", extras = ["torch"], specifier = ">=0.35.2" },
     { name = "protobuf", specifier = ">=6.33.1" },
