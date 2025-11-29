@@ -33,7 +33,9 @@ from diffusers.utils import (
 from diffusers.utils.torch_utils import randn_tensor
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 from diffusers.pipelines.flux.pipeline_output import FluxPipelineOutput
-
+import hashlib
+import pathlib
+import os
 
 XLA_AVAILABLE = False
 
@@ -338,6 +340,7 @@ class FluxPipeline(
         pooled_prompt_embeds: Optional[torch.FloatTensor] = None,
         max_sequence_length: int = 512,
         lora_scale: Optional[float] = None,
+        path_to_embeds:str = None
     ):
         r"""
 
@@ -360,6 +363,16 @@ class FluxPipeline(
             lora_scale (`float`, *optional*):
                 A lora scale that will be applied to all LoRA layers of the text encoder if LoRA layers are loaded.
         """
+        if path_to_embeds is not None:
+            return torch.load(path_to_embeds)
+
+        cache_dir = "/home/fikus/cuda-programs/fast-flux/cache"
+        if isinstance(prompt,str):
+            hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            embed_path = os.path.join(cache_dir,f"{hash}.pt")
+            if pathlib.Path(embed_path).exists():
+                return torch.load(embed_path)
+
         device = device or self._execution_device
 
         # set lora scale so that monkey patched LoRA
@@ -408,6 +421,11 @@ class FluxPipeline(
             else self.transformer.dtype
         )
         text_ids = torch.zeros(prompt_embeds.shape[1], 3).to(device=device, dtype=dtype)
+
+        if len(prompt) == 1:
+            hash = hashlib.sha256(prompt[0].encode("utf-8")).hexdigest()
+            embed_path = os.path.join(cache_dir,f"{hash}.pt")
+            torch.save([prompt_embeds, pooled_prompt_embeds, text_ids],embed_path)
 
         return prompt_embeds, pooled_prompt_embeds, text_ids
 
@@ -744,6 +762,7 @@ class FluxPipeline(
         callback_on_step_end: Optional[Callable[[int, int, Dict], None]] = None,
         callback_on_step_end_tensor_inputs: List[str] = ["latents"],
         max_sequence_length: int = 512,
+        path_to_embeds:str = None
     ):
         r"""
         Function invoked when calling the pipeline for generation.
@@ -901,6 +920,7 @@ class FluxPipeline(
             num_images_per_prompt=num_images_per_prompt,
             max_sequence_length=max_sequence_length,
             lora_scale=lora_scale,
+            path_to_embeds=path_to_embeds
         )
         if do_true_cfg:
             (
@@ -917,6 +937,12 @@ class FluxPipeline(
                 max_sequence_length=max_sequence_length,
                 lora_scale=lora_scale,
             )
+            if negative_prompt_embeds is not None:
+                negative_prompt_embeds = negative_prompt_embeds.to("cuda")
+            if negative_pooled_prompt_embeds is not None:
+                negative_pooled_prompt_embeds = negative_pooled_prompt_embeds.to("cuda")
+            if negative_text_ids is not None:
+                negative_text_ids = negative_text_ids.to("cuda")
 
         # 4. Prepare latent variables
         num_channels_latents = self.transformer.config.in_channels // 4
@@ -1011,6 +1037,9 @@ class FluxPipeline(
                 device,
                 batch_size * num_images_per_prompt,
             )
+            if negative_image_embeds is not None:
+                for emb in negative_image_embeds:
+                    emb.to("cuda")
 
         # 6. Denoising loop
         # We set the index here to remove DtoH sync, helpful especially during compilation.
@@ -1023,21 +1052,15 @@ class FluxPipeline(
             text_ids = text_ids.to("cuda")
         if latent_image_ids is not None:
             latent_image_ids = latent_image_ids.to("cuda")
+        if latents is not None:
+            latents = latents.to("cuda")
         if guidance is not None:
             guidance = guidance.to("cuda")
-        if negative_prompt_embeds is not None:
-            negative_prompt_embeds = negative_prompt_embeds.to("cuda")
-        if negative_pooled_prompt_embeds is not None:
-            negative_pooled_prompt_embeds = negative_pooled_prompt_embeds.to("cuda")
-        if negative_text_ids is not None:
-            negative_text_ids = negative_text_ids.to("cuda")
 
         if image_embeds is not None:
             for emb in image_embeds:
                 emb.to("cuda")
-        if negative_image_embeds is not None:
-            for emb in negative_image_embeds:
-                emb.to("cuda")
+        
 
         self.scheduler.set_begin_index(0)
         with self.progress_bar(total=num_inference_steps) as progress_bar:
@@ -1051,7 +1074,7 @@ class FluxPipeline(
                         image_embeds
                     )
                 # broadcast to batch dimension in a way that's compatible with ONNX/Core ML
-                timestep = t.expand(latents.shape[0]).to(latents.dtype)
+                timestep = t.expand(latents.shape[0]).to(latents.dtype).to("cuda")
 
                 with self.transformer.cache_context("cond"):
 
@@ -1115,8 +1138,6 @@ class FluxPipeline(
                 ):
                     progress_bar.update()
 
-                if XLA_AVAILABLE:
-                    xm.mark_step()
 
         self._current_timestep = None
 
